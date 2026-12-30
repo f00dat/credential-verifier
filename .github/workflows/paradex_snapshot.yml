@@ -1,4 +1,4 @@
-# retrigger 2026 12 30
+# retrigger 2026 12 30 runner padrao
 name: Paradex ABI Snapshot
 
 on:
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   snapshot:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Collect public Paradex contract data
