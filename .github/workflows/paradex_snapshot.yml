@@ -1,0 +1,168 @@
+name: Paradex ABI Snapshot
+
+on:
+  push:
+    paths:
+      - .github/workflows/paradex_snapshot.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect public Paradex contract data
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          NETWORKS = {
+              "mainnet": {
+                  "rpc": "https://rpc.api.prod.paradex.trade/rpc/v0_10",
+                  "addresses": {
+                      "oracle": "0x0662d75749ee4b4afa63f891308cb0bae63ce10999d1c332d92b53eb9ac0a0d3",
+                      "registry": "0x0355b9f48262d37607098294a37aea883cf34cb81458039e8c0d0871a4f4e4e8",
+                      "vault_factory": "0x071408d2903ac0876602f105a198c17028519d7f48f318adb94a0650c686dfc3",
+                      "paraclear": "0x03ca9388f8d4e04adecbd7b06b9b24a33030a593522248a7bddd87afc0b61a0c",
+                      "staking": "0x1328a30ebfc021f8e75fa960d4bfd687f1d5522cd8c10547417c09053ca2243",
+                      "assets_manager": "0x6c6c59ae5f6a974195dce32fc8b011a6f99a2f352bd8b3f5245e4689156b01",
+                      "dime": "0x316cb56a8cc7c478ea7c9b22f33571330bc61ea0312f2222d182b4b6b3fa4b2"
+                  }
+              },
+              "testnet": {
+                  "rpc": "https://rpc.api.testnet.paradex.trade/rpc/v0_10",
+                  "addresses": {
+                      "oracle": "0xec612cb3dfba9a93b456a41dae487c6902c2585c3ea3e4ef84287ac1d6203",
+                      "paraclear": "0x5b0669ad81fa0ddba0f44bd2ca25ce5194ea8f165fd3699b2ffad1a247ab6e5",
+                      "staking": "0x12f21edda80f7adfecd0d8e68ccc6723274ddeb87b3842e8d14446c1f85073d",
+                      "dime": "0x333b74eff9fb8917cf4b1491f41a4fa2b3c999989507ac9729b44c048f47a66"
+                  }
+              }
+          }
+
+          def request_json(url, body):
+              encoded = json.dumps(body).encode()
+              request = urllib.request.Request(
+                  url,
+                  data=encoded,
+                  headers={
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                      "User-Agent": "ParadexSecurityResearch"
+                  },
+                  method="POST"
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=90) as response:
+                      return json.loads(response.read().decode())
+              except urllib.error.HTTPError as error:
+                  raw = error.read().decode(errors="replace")
+                  try:
+                      parsed = json.loads(raw)
+                  except Exception:
+                      parsed = raw
+                  return {"http_status": error.code, "error_body": parsed}
+              except Exception as error:
+                  return {"exception": type(error).__name__, "message": str(error)}
+
+          counter = 0
+
+          def rpc(url, method, params):
+              global counter
+              counter += 1
+              return request_json(url, {
+                  "jsonrpc": "2.0",
+                  "id": counter,
+                  "method": method,
+                  "params": params
+              })
+
+          def result_or_full(response):
+              if isinstance(response, dict) and "result" in response:
+                  return response["result"]
+              return response
+
+          def compact_class(value):
+              value = result_or_full(value)
+              if not isinstance(value, dict):
+                  return value
+              return {
+                  "contract_class_version": value.get("contract_class_version"),
+                  "entry_points_by_type": value.get("entry_points_by_type"),
+                  "abi": value.get("abi")
+              }
+
+          snapshot = {"collected_at": int(time.time()), "networks": {}}
+
+          for name, config in NETWORKS.items():
+              url = config["rpc"]
+              number_response = rpc(url, "starknet_blockNumber", [])
+              block_number = result_or_full(number_response)
+              network = {
+                  "rpc": url,
+                  "chain_id": result_or_full(rpc(url, "starknet_chainId", [])),
+                  "spec_version": result_or_full(rpc(url, "starknet_specVersion", [])),
+                  "block_number": block_number,
+                  "contracts": {}
+              }
+
+              for label, address in config["addresses"].items():
+                  block_id = {"block_tag": "latest"}
+                  class_hash = rpc(url, "starknet_getClassHashAt", {
+                      "block_id": block_id,
+                      "contract_address": address
+                  })
+                  class_at = rpc(url, "starknet_getClassAt", {
+                      "block_id": block_id,
+                      "contract_address": address
+                  })
+                  network["contracts"][label] = {
+                      "address": address,
+                      "class_hash": result_or_full(class_hash),
+                      "class": compact_class(class_at)
+                  }
+
+              staking = config["addresses"].get("staking")
+              if staking and isinstance(block_number, int):
+                  pages = []
+                  continuation = None
+                  start_block = max(0, block_number - 2500000)
+                  for _ in range(100):
+                      event_filter = {
+                          "from_block": {"block_number": start_block},
+                          "to_block": {"block_tag": "latest"},
+                          "address": staking,
+                          "keys": [],
+                          "chunk_size": 1000
+                      }
+                      if continuation:
+                          event_filter["continuation_token"] = continuation
+                      response = rpc(url, "starknet_getEvents", {"filter": event_filter})
+                      pages.append(result_or_full(response))
+                      current = result_or_full(response)
+                      continuation = current.get("continuation_token") if isinstance(current, dict) else None
+                      if not continuation:
+                          break
+                  network["staking_event_start_block"] = start_block
+                  network["staking_events"] = pages
+
+              snapshot["networks"][name] = network
+
+          with open("paradex_snapshot.json", "w", encoding="utf-8") as file:
+              json.dump(snapshot, file, indent=2, sort_keys=True)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paradex_snapshot
+          path: paradex_snapshot.json
+          retention-days: 1
