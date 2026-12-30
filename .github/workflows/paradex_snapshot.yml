@@ -11,11 +11,9 @@ permissions:
 
 jobs:
   snapshot:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
       - name: Collect public Paradex contract data
         shell: bash
         run: |
@@ -28,6 +26,7 @@ jobs:
           NETWORKS = {
               "mainnet": {
                   "rpc": "https://rpc.api.prod.paradex.trade/rpc/v0_10",
+                  "explorer": "https://voyager.prod.paradex.trade",
                   "addresses": {
                       "oracle": "0x0662d75749ee4b4afa63f891308cb0bae63ce10999d1c332d92b53eb9ac0a0d3",
                       "registry": "0x0355b9f48262d37607098294a37aea883cf34cb81458039e8c0d0871a4f4e4e8",
@@ -40,37 +39,44 @@ jobs:
               },
               "testnet": {
                   "rpc": "https://rpc.api.testnet.paradex.trade/rpc/v0_10",
+                  "explorer": "https://voyager.testnet.paradex.trade",
                   "addresses": {
-                      "oracle": "0xec612cb3dfba9a93b456a41dae487c6902c2585c3ea3e4ef84287ac1d6203",
-                      "paraclear": "0x5b0669ad81fa0ddba0f44bd2ca25ce5194ea8f165fd3699b2ffad1a247ab6e5",
-                      "staking": "0x12f21edda80f7adfecd0d8e68ccc6723274ddeb87b3842e8d14446c1f85073d",
-                      "dime": "0x333b74eff9fb8917cf4b1491f41a4fa2b3c999989507ac9729b44c048f47a66"
+                      "oracle": "0x0ec612cb3dfba9a93b456a41dae487c6902c2585c3ea3e4ef84287ac1d6203",
+                      "paraclear": "0x05b0669ad81fa0ddba0f44bd2ca25ce5194ea8f165fd3699b2ffad1a247ab6e5",
+                      "staking": "0x012f21edda80f7adfecd0d8e68ccc6723274ddeb87b3842e8d14446c1f85073d",
+                      "dime": "0x0333b74eff9fb8917cf4b1491f41a4fa2b3c999989507ac9729b44c048f47a66"
                   }
               }
           }
 
-          def request_json(url, body):
-              encoded = json.dumps(body).encode()
+          def http_json(url, body=None):
+              headers = {
+                  "Content-Type": "application/json",
+                  "Accept": "application/json",
+                  "User-Agent": "ParadexSecurityResearch"
+              }
+              data = None if body is None else json.dumps(body).encode()
               request = urllib.request.Request(
                   url,
-                  data=encoded,
-                  headers={
-                      "Content-Type": "application/json",
-                      "Accept": "application/json",
-                      "User-Agent": "ParadexSecurityResearch"
-                  },
-                  method="POST"
+                  data=data,
+                  headers=headers,
+                  method="GET" if body is None else "POST"
               )
               try:
                   with urllib.request.urlopen(request, timeout=90) as response:
-                      return json.loads(response.read().decode())
+                      raw = response.read().decode(errors="replace")
+                      try:
+                          parsed = json.loads(raw)
+                      except Exception:
+                          parsed = {"raw": raw}
+                      return {"status": response.status, "body": parsed}
               except urllib.error.HTTPError as error:
                   raw = error.read().decode(errors="replace")
                   try:
                       parsed = json.loads(raw)
                   except Exception:
-                      parsed = raw
-                  return {"http_status": error.code, "error_body": parsed}
+                      parsed = {"raw": raw}
+                  return {"status": error.code, "body": parsed}
               except Exception as error:
                   return {"exception": type(error).__name__, "message": str(error)}
 
@@ -79,20 +85,18 @@ jobs:
           def rpc(url, method, params):
               global counter
               counter += 1
-              return request_json(url, {
+              response = http_json(url, {
                   "jsonrpc": "2.0",
                   "id": counter,
                   "method": method,
                   "params": params
               })
-
-          def result_or_full(response):
-              if isinstance(response, dict) and "result" in response:
-                  return response["result"]
+              body = response.get("body") if isinstance(response, dict) else None
+              if isinstance(body, dict) and "result" in body:
+                  return body["result"]
               return response
 
           def compact_class(value):
-              value = result_or_full(value)
               if not isinstance(value, dict):
                   return value
               return {
@@ -101,16 +105,19 @@ jobs:
                   "abi": value.get("abi")
               }
 
-          snapshot = {"collected_at": int(time.time()), "networks": {}}
+          snapshot = {
+              "collected_at": int(time.time()),
+              "swagger": http_json("https://api.prod.paradex.trade/swagger/doc.json"),
+              "networks": {}
+          }
 
-          for name, config in NETWORKS.items():
+          for network_name, config in NETWORKS.items():
               url = config["rpc"]
-              number_response = rpc(url, "starknet_blockNumber", [])
-              block_number = result_or_full(number_response)
+              block_number = rpc(url, "starknet_blockNumber", [])
               network = {
                   "rpc": url,
-                  "chain_id": result_or_full(rpc(url, "starknet_chainId", [])),
-                  "spec_version": result_or_full(rpc(url, "starknet_specVersion", [])),
+                  "chain_id": rpc(url, "starknet_chainId", []),
+                  "spec_version": rpc(url, "starknet_specVersion", []),
                   "block_number": block_number,
                   "contracts": {}
               }
@@ -125,37 +132,41 @@ jobs:
                       "block_id": block_id,
                       "contract_address": address
                   })
-                  network["contracts"][label] = {
+                  contract = {
                       "address": address,
-                      "class_hash": result_or_full(class_hash),
-                      "class": compact_class(class_at)
+                      "class_hash": class_hash,
+                      "class": class_at if label in {"staking", "assets_manager"} else compact_class(class_at),
+                      "explorer_contract": http_json(f"{config['explorer']}/api/contract/{address}")
                   }
+                  network["contracts"][label] = contract
 
-              staking = config["addresses"].get("staking")
-              if staking and isinstance(block_number, int):
-                  pages = []
-                  continuation = None
-                  start_block = max(0, block_number - 2500000)
-                  for _ in range(100):
-                      event_filter = {
-                          "from_block": {"block_number": start_block},
-                          "to_block": {"block_tag": "latest"},
-                          "address": staking,
-                          "keys": [],
-                          "chunk_size": 1000
-                      }
-                      if continuation:
-                          event_filter["continuation_token"] = continuation
-                      response = rpc(url, "starknet_getEvents", {"filter": event_filter})
-                      pages.append(result_or_full(response))
-                      current = result_or_full(response)
-                      continuation = current.get("continuation_token") if isinstance(current, dict) else None
-                      if not continuation:
-                          break
-                  network["staking_event_start_block"] = start_block
-                  network["staking_events"] = pages
+              if isinstance(block_number, int):
+                  start_block = max(0, block_number - 3000000)
+                  for label in ("staking", "assets_manager"):
+                      address = config["addresses"].get(label)
+                      if not address:
+                          continue
+                      pages = []
+                      continuation = None
+                      for _ in range(100):
+                          event_filter = {
+                              "from_block": {"block_number": start_block},
+                              "to_block": {"block_tag": "latest"},
+                              "address": address,
+                              "keys": [],
+                              "chunk_size": 1000
+                          }
+                          if continuation:
+                              event_filter["continuation_token"] = continuation
+                          current = rpc(url, "starknet_getEvents", {"filter": event_filter})
+                          pages.append(current)
+                          continuation = current.get("continuation_token") if isinstance(current, dict) else None
+                          if not continuation:
+                              break
+                      network[f"{label}_event_start_block"] = start_block
+                      network[f"{label}_events"] = pages
 
-              snapshot["networks"][name] = network
+              snapshot["networks"][network_name] = network
 
           with open("paradex_snapshot.json", "w", encoding="utf-8") as file:
               json.dump(snapshot, file, indent=2, sort_keys=True)
